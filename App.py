@@ -520,7 +520,7 @@ def build_employees_dec(emp_order, raw_records, fixes, wfh_records, year, month,
         # Paid Sunday/holiday credit uses its own fixed standard hours
         # (8:30 = 8.5 decimal FT / 8:00 = 8.0 decimal PT by default) — NOT
         # the attendance daily target (daily_target/pt_daily_target) and
-        # NOT the payroll Sal Per Hour divisor (8.3 FT / 8.0 PT), which are
+        # NOT the payroll Sal Per Hour divisor (8.5 FT / 8.0 PT), which are
         # separate, independently configurable figures.
         emp_daily_target = pt_holiday_hours if uid in part_time_list else ft_holiday_hours
 
@@ -558,27 +558,16 @@ def build_employees_dec(emp_order, raw_records, fixes, wfh_records, year, month,
                 if day not in week_data.get(wk, {}):
                     week_data[wk][day] = hrs
 
-        # Inject paid holiday hrs (at the employee's own daily target) —
-        # credited to hours but NOT a working day. Applies to Sundays too.
-        # Only fills days with no punch/WFH entry.
-        for hday in holiday_day_nums:
+        # Every Sunday and holiday is a paid day at the employee's own
+        # credit hours (not a working day). If they also punched in/worked
+        # from home that day, the hours worked are paid ON TOP of the credit.
+        for cday in holiday_day_nums | month_sundays:
             try:
-                date(year, month, hday)
-            except:
+                date(year, month, cday)
+            except ValueError:
                 continue
-            wk = get_week_number(hday, year, month)
-            if hday not in week_data.get(wk, {}):
-                week_data[wk][hday] = emp_daily_target   # paid holiday
-
-        # Auto-credit Sundays with no actual punch/WFH data — treated like a
-        # paid day off (same as a holiday) so they never register as shortage.
-        # Real Sunday punches (already added above) are left untouched.
-        for sday in month_sundays:
-            if sday in holiday_day_nums:
-                continue   # already handled by holiday injection
-            wk = get_week_number(sday, year, month)
-            if sday not in week_data.get(wk, {}):
-                week_data[wk][sday] = emp_daily_target
+            wk = get_week_number(cday, year, month)
+            week_data[wk][cday] = week_data[wk].get(cday, 0.0) + emp_daily_target
 
         if week_data:
             employees_dec[uid] = dict(week_data)
@@ -780,7 +769,7 @@ def write_summary_sheet(wb, employees_dec, emp_order, raw_records,
 def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_str,
                               year, month, daily_target, part_time_list, pt_daily_target,
                               holiday_dates, wfh_records, row_map, salary_map=None,
-                              ft_payroll_daily_hours=8.3, pt_payroll_daily_hours=8.0):
+                              ft_payroll_daily_hours=8.5, pt_payroll_daily_hours=8.0):
     ws = wb.create_sheet("Consolidated Report")
     salary_map = salary_map or {}
 
@@ -899,7 +888,10 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
 
         monthly_salary = salary_map.get(normalize_id(emp_id))
 
-        if monthly_salary:
+        if True:
+            # Formulas are written for every employee, even with no salary yet:
+            # they stay blank until N (Monthly Salary) is filled in Excel, then
+            # calculate by themselves.
             # Days-based payroll formula (matches the existing manual salary
             # sheet), fully formula-driven so it recalculates in Excel if
             # hours or leave are edited afterward:
@@ -918,16 +910,17 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             #   Calculated Salary (U)      = Gross Salary + Extra Sal
             #
             # "Standard daily hours" here is the payroll-specific constant
-            # (8.30 FT / 8.00 PT by default) — NOT the attendance daily
+            # (8.50 FT / 8.00 PT by default) — NOT the attendance daily
             # target (daily_target/pt_daily_target), which is a separate
             # figure used only for Target Hours/Excess/Shortage tracking.
             payroll_daily = pt_payroll_daily_hours if uid in part_time_list else ft_payroll_daily_hours
-            f_sal_per_day  = f"=ROUND(N{data_row}/{days_in_month},4)"
-            f_days_payroll = f"={days_in_month}-J{data_row}"
-            f_gross        = f"=ROUND(O{data_row}*P{data_row},2)"
-            f_sal_per_hour = f"=ROUND(O{data_row}/{payroll_daily},4)"
-            f_extra_sal    = f"=ROUND(V{data_row}*R{data_row},2)"
-            f_calc_salary  = f"=ROUND(Q{data_row}+T{data_row},2)"
+            blank = f'N{data_row}=""'
+            f_sal_per_day  = f'=IF({blank},"",ROUND(N{data_row}/{days_in_month},4))'
+            f_days_payroll = f'=IF({blank},"",{days_in_month}-J{data_row})'
+            f_gross        = f'=IF({blank},"",ROUND(O{data_row}*P{data_row},2))'
+            f_sal_per_hour = f'=IF({blank},"",ROUND(O{data_row}/{payroll_daily},4))'
+            f_extra_sal    = f'=IF({blank},"",ROUND(V{data_row}*R{data_row},2))'
+            f_calc_salary  = f'=IF({blank},"",ROUND(Q{data_row}+T{data_row},2))'
         else:
             f_sal_per_day   = None
             f_days_payroll  = None
@@ -999,7 +992,8 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
 
 def write_individual_sheet(wb, uid, week_dict, period_str, year, month,
                            daily_target, is_part_time, pt_daily_target,
-                           holiday_dates, wfh_records, raw_records):
+                           holiday_dates, wfh_records, raw_records,
+                           ft_holiday_hours=8.5, pt_holiday_hours=8.0):
     ws_name = (uid[:28]
                .replace(":", "").replace("/", "").replace("*", "")
                .replace("?", "").replace("[", "").replace("]", "").strip())
@@ -1043,16 +1037,22 @@ def write_individual_sheet(wb, uid, week_dict, period_str, year, month,
 
             is_holiday    = day in holiday_day_nums
             is_wfh        = day in wfh_dict
-            is_auto_sunday = (d_name == "Sunday" and not is_holiday and not is_wfh
-                               and day not in punched_days)
-
-            if is_holiday:
+            is_sunday     = d_name == "Sunday"
+            worked_extra  = day in punched_days or is_wfh
+            credit        = pt_holiday_hours if is_part_time else ft_holiday_hours
+            if (is_holiday or is_sunday) and worked_extra:
+                kind = "Holiday" if is_holiday else "Sunday"
+                fill_c = C_HOLIDAY_BG
+                note   = (f"{kind} paid {decimal_to_hhmm(credit)} + worked "
+                          f"{decimal_to_hhmm(max(0.0, hrs - credit))}")
+                is_wfh = False
+            elif is_holiday:
                 fill_c, note = C_HOLIDAY_BG, f"Holiday (Paid – {decimal_to_hhmm(hrs)} hrs)"
             elif is_wfh:
                 info   = wfh_dict[day]
                 fill_c = C_WFH_BG
                 note   = f"WFH  {info.get('in','?')} → {info.get('out','?')}"
-            elif is_auto_sunday:
+            elif is_sunday:
                 fill_c, note = C_HOLIDAY_BG, f"Sunday (Paid – {decimal_to_hhmm(hrs)} hrs)"
             else:
                 fill_c, note = C_ALT_ROW, ""
@@ -1140,7 +1140,8 @@ def write_wfh_sheet(wb, emp_order, raw_records, wfh_records, year, month, period
 def generate_report(employees_dec, emp_order, raw_records, period_str,
                     year, month, daily_target, part_time_list, pt_daily_target,
                     holiday_dates, wfh_records, salary_map=None,
-                    ft_payroll_daily_hours=8.3, pt_payroll_daily_hours=8.0):
+                    ft_payroll_daily_hours=8.5, pt_payroll_daily_hours=8.0,
+                    ft_holiday_hours=8.5, pt_holiday_hours=8.0):
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -1164,7 +1165,8 @@ def generate_report(employees_dec, emp_order, raw_records, period_str,
         if uid in employees_dec:
             write_individual_sheet(wb, uid, employees_dec[uid], period_str, year, month,
                                    daily_target, uid in part_time_list, pt_daily_target,
-                                   holiday_dates, wfh_records, raw_records)
+                                   holiday_dates, wfh_records, raw_records,
+                                   ft_holiday_hours, pt_holiday_hours)
 
     sheet_order = ["Weekly Summary", "Consolidated Report", "WFH Log", RAW_SHEET]
     for uid in emp_order:
@@ -1447,7 +1449,7 @@ def main():
 
         sc1, sc2 = st.columns(2)
         ft_payroll_daily_hours = sc1.number_input(
-            "FT Standard Daily Hours (salary rate)", min_value=0.1, value=8.3, step=0.05,
+            "FT Standard Daily Hours (salary rate)", min_value=0.1, value=8.5, step=0.05,
             help="Used only for the payroll Sal Per Hour calculation — "
                  "separate from the Full-Time Weekly Target above (which "
                  "drives Target Hours/Excess/Shortage) and from the Sunday/"
@@ -1625,7 +1627,8 @@ def main():
             employees_dec, active_employees, raw_records, period_str,
             year, month, daily_target, part_time_list, pt_daily_target,
             holiday_dates, wfh_records, salary_map,
-            ft_payroll_daily_hours, pt_payroll_daily_hours
+            ft_payroll_daily_hours, pt_payroll_daily_hours,
+            ft_holiday_credit_hours, pt_holiday_credit_hours
         )
         st.download_button(
             "⬇️ Download attendance_report.xlsx",
