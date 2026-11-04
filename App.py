@@ -127,6 +127,21 @@ def get_week_target(relative_wk, year, month, daily_target):
             break
     return round(wd * daily_target, 2)
 
+# A few people have their own daily target in the sheet (e.g. 4:00) that is
+# neither the full-time nor the part-time standard. For them that sheet value
+# drives everything: weekly target, Sunday/holiday credit and salary hour rate.
+def custom_target(raw_records, uid):
+    return raw_records[uid].get('custom_target')
+
+def emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target):
+    return custom_target(raw_records, uid) or (pt_daily_target if uid in part_time_list else daily_target)
+
+def emp_credit_for(raw_records, uid, part_time_list, ft_holiday_hours, pt_holiday_hours):
+    return custom_target(raw_records, uid) or (pt_holiday_hours if uid in part_time_list else ft_holiday_hours)
+
+def emp_payroll_hours_for(raw_records, uid, part_time_list, ft_hours, pt_hours):
+    return custom_target(raw_records, uid) or (pt_hours if uid in part_time_list else ft_hours)
+
 def get_month_sundays(year, month):
     total = calendar.monthrange(year, month)[1]
     return [d for d in range(1, total + 1) if date(year, month, d).weekday() == 6]
@@ -522,7 +537,7 @@ def build_employees_dec(emp_order, raw_records, fixes, wfh_records, year, month,
         # the attendance daily target (daily_target/pt_daily_target) and
         # NOT the payroll Sal Per Hour divisor (8.5 FT / 8.0 PT), which are
         # separate, independently configurable figures.
-        emp_daily_target = pt_holiday_hours if uid in part_time_list else ft_holiday_hours
+        emp_daily_target = emp_credit_for(raw_records, uid, part_time_list, ft_holiday_hours, pt_holiday_hours)
 
         # Skip relieved employees — no punches and no WFH for the entire month
         if not p_dict and not has_wfh:
@@ -657,7 +672,7 @@ def write_raw_data_sheet(wb, employees_dec, emp_order, raw_records,
     for uid in emp_order:
         if uid not in employees_dec:
             continue
-        current_daily = pt_daily_target if uid in part_time_list else daily_target
+        current_daily = emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target)
         week_dict     = employees_dec[uid]
         row_map[uid]  = {}
         leave_by_week = get_leave_days_by_week(uid, raw_records, year, month,
@@ -716,7 +731,7 @@ def write_summary_sheet(wb, employees_dec, emp_order, raw_records,
     for uid in emp_order:
         if uid not in employees_dec or uid not in row_map:
             continue
-        current_daily = pt_daily_target if uid in part_time_list else daily_target
+        current_daily = emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target)
         leave_by_week = get_leave_days_by_week(uid, raw_records, year, month,
                                                 holiday_dates, wfh_records)
         for wk in sorted(employees_dec[uid].keys()):
@@ -896,7 +911,7 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
         holidays_on_leave = get_holidays_on_leave(uid, raw_records, year, month, holiday_dates, wfh_records)
 
         wk_dict           = employees_dec[uid]
-        current_daily     = pt_daily_target if uid in part_time_list else daily_target
+        current_daily     = emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target)
         leave_by_week     = get_leave_days_by_week(uid, raw_records, year, month,
                                                      holiday_dates, wfh_records)
         total_hours_dec   = sum(sum(d.values()) for d in wk_dict.values())
@@ -931,7 +946,8 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             # (8.50 FT / 8.00 PT by default) — NOT the attendance daily
             # target (daily_target/pt_daily_target), which is a separate
             # figure used only for Target Hours/Excess/Shortage tracking.
-            hours_ref      = "$I$3" if uid in part_time_list else "$F$3"
+            hours_ref      = (str(custom_target(raw_records, uid)) if custom_target(raw_records, uid)
+                              else "$I$3" if uid in part_time_list else "$F$3")
             blank = f'N{data_row}=""'
             f_sal_per_day  = f'=IF({blank},"",ROUND(N{data_row}/{days_ref},4))'
             f_days_payroll = f'=IF({blank},"",{days_ref}-J{data_row})'
@@ -1033,7 +1049,7 @@ def write_individual_sheet(wb, uid, week_dict, period_str, year, month,
     holiday_day_nums = set(hd.day for hd in holiday_dates if hd.year == year and hd.month == month)
     wfh_dict         = wfh_records.get(uid, {})
     punched_days     = set(raw_records[uid]['punches'].keys())
-    current_daily    = pt_daily_target if is_part_time else daily_target
+    current_daily    = emp_daily_target_for(raw_records, uid, [uid] if is_part_time else [], daily_target, pt_daily_target)
     leave_by_week    = get_leave_days_by_week(uid, raw_records, year, month,
                                                holiday_dates, wfh_records)
 
@@ -1063,7 +1079,7 @@ def write_individual_sheet(wb, uid, week_dict, period_str, year, month,
             is_wfh        = day in wfh_dict
             is_sunday     = d_name == "Sunday"
             worked_extra  = day in punched_days or is_wfh
-            credit        = pt_holiday_hours if is_part_time else ft_holiday_hours
+            credit        = emp_credit_for(raw_records, uid, [uid] if is_part_time else [], ft_holiday_hours, pt_holiday_hours)
             if (is_holiday or is_sunday) and worked_extra:
                 kind = "Holiday" if is_holiday else "Sunday"
                 fill_c = C_HOLIDAY_BG
@@ -1240,7 +1256,12 @@ def main():
     # Part-time = daily target below the full-time one in the sheet (8:30 FT / 8:00 PT).
     targets      = sorted({round(b['target'], 4) for b in blocks if b['target']})
     ft_sheet_tgt = targets[-1] if targets else 8.5
-    pt_sheet_tgt = targets[0] if len(targets) > 1 else 8.0
+    pt_sheet_tgt = 8.0
+    def custom_hours(b):
+        t = b['target']
+        if not t or abs(t - ft_sheet_tgt) < 0.01 or abs(t - pt_sheet_tgt) < 0.01:
+            return None
+        return round(t, 4)
     is_pt_block  = lambda b: bool(b['target']) and b['target'] < ft_sheet_tgt - 1e-6
 
     # Name → ID (logs sheet) and name → salary row (salary sheet), best guesses
@@ -1293,7 +1314,8 @@ def main():
         uid = f"{b['name'].title()} (ID: {emp_no})"
         if uid in raw_records:
             uid = f"{uid} #{k + 1}"
-        raw_records[uid] = {'name': b['name'], 'id': emp_no, 'punches': b['punches']}
+        raw_records[uid] = {'name': b['name'], 'id': emp_no, 'punches': b['punches'],
+                            'custom_target': custom_hours(b)}
         emp_order.append(uid)
         if bool(row["Part-time"]):
             part_time_list.append(uid)
@@ -1348,6 +1370,14 @@ def main():
             )
         else:
             st.caption("No part-time employees found in the sheet.")
+        custom_list = [u for u in active_employees if raw_records[u].get('custom_target')]
+        if custom_list:
+            st.caption(
+                "**Own daily target from the sheet:** "
+                + ", ".join(f"{raw_records[u]['name'].title()} ({decimal_to_hhmm(raw_records[u]['custom_target'])})"
+                            for u in custom_list)
+                + " — their target, Sunday/holiday credit and salary hour rate use this."
+            )
 
         st.divider()
         st.subheader("🏖️ Office Holidays")
@@ -1552,7 +1582,7 @@ def main():
         hol_on_leave = get_holidays_on_leave(uid, raw_records, year, month, holiday_dates, wfh_records)
 
         week_dict     = employees_dec[uid]
-        current_daily = pt_daily_target if uid in part_time_list else daily_target
+        current_daily = emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target)
         leave_by_week = get_leave_days_by_week(uid, raw_records, year, month,
                                                 holiday_dates, wfh_records)
         for wk in sorted(week_dict.keys()):
@@ -1597,7 +1627,7 @@ def main():
             monthly_salary = salary_map.get(emp_id)
             if not monthly_salary:
                 continue
-            current_daily    = pt_daily_target if uid in part_time_list else daily_target
+            current_daily    = emp_daily_target_for(raw_records, uid, part_time_list, daily_target, pt_daily_target)
             week_dict        = employees_dec[uid]
             leave_by_week    = get_leave_days_by_week(uid, raw_records, year, month,
                                                         holiday_dates, wfh_records)
@@ -1618,7 +1648,7 @@ def main():
             # The hour-level pay adjustment uses Net Hours (Excess - Shortage,
             # same figure as the Net Hours column), not a separate days-based
             # "extra time" comparison.
-            payroll_daily  = pt_payroll_daily_hours if uid in part_time_list else ft_payroll_daily_hours
+            payroll_daily  = emp_payroll_hours_for(raw_records, uid, part_time_list, ft_payroll_daily_hours, pt_payroll_daily_hours)
             sal_per_day    = monthly_salary / days_in_month
             days_payroll   = days_in_month - leave_days
             gross_salary   = round(sal_per_day * days_payroll, 2)
