@@ -782,6 +782,8 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
         "Monthly Salary", "Sal Per Day", "Days Worked (Payroll)", "Gross Salary",
         "Sal Per Hour", "Net Hours (hrs)", "Extra Sal", "Calculated Salary",
         "Net Hours (raw)",   # V — hidden helper: plain number, for math only
+        "Extra Days",        # W — input: days of extra pay (1 = one extra day's salary)
+        "Extra Day Pay",     # X — Extra Days x Sal Per Day, added to Calculated Salary
     ]
     num_cols = len(headers)
     days_in_month = calendar.monthrange(year, month)[1]
@@ -793,14 +795,30 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
     c.fill      = make_fill(C_HEADER_BG)
     c.alignment = make_align()
 
-    hdr_row = 3
+    # Row 2: holidays note. Row 3: payroll inputs the formulas below read from,
+    # so changing one here recalculates every employee's salary.
+    hdr_row = 4
     if holiday_dates:
         ws.merge_cells(f"A2:{get_column_letter(num_cols)}2")
         ws["A2"].value     = "Holidays: " + ", ".join(hd.strftime("%d-%b-%Y") for hd in sorted(holiday_dates))
         ws["A2"].font      = make_font(True, "7B3F00", 9)
         ws["A2"].fill      = make_fill(C_HOLIDAY_BG)
         ws["A2"].alignment = make_align()
-        hdr_row = 4
+
+    for rng, label, cell, val in [
+        ("A3:B3", "Days in month (payroll) ✏️", "C3", days_in_month),
+        ("D3:E3", "FT std daily hrs (rate) ✏️",  "F3", ft_payroll_daily_hours),
+        ("G3:H3", "PT std daily hrs (rate) ✏️",  "I3", pt_payroll_daily_hours),
+    ]:
+        ws.merge_cells(rng)
+        lc = ws[rng.split(":")[0]]
+        lc.value = label
+        lc.font, lc.alignment = make_font(True, "7B3F00", 9), make_align()
+        vc = ws[cell]
+        vc.value = val
+        vc.font, vc.fill, vc.border, vc.alignment = (
+            make_font(True), make_fill(C_HOLIDAY_BG), make_border(), make_align())
+    days_ref = "$C$3"
 
     for col, h in enumerate(headers, 1):
         c = ws.cell(row=hdr_row, column=col, value=h)
@@ -913,14 +931,15 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             # (8.50 FT / 8.00 PT by default) — NOT the attendance daily
             # target (daily_target/pt_daily_target), which is a separate
             # figure used only for Target Hours/Excess/Shortage tracking.
-            payroll_daily = pt_payroll_daily_hours if uid in part_time_list else ft_payroll_daily_hours
+            hours_ref      = "$I$3" if uid in part_time_list else "$F$3"
             blank = f'N{data_row}=""'
-            f_sal_per_day  = f'=IF({blank},"",ROUND(N{data_row}/{days_in_month},4))'
-            f_days_payroll = f'=IF({blank},"",{days_in_month}-J{data_row})'
+            f_sal_per_day  = f'=IF({blank},"",ROUND(N{data_row}/{days_ref},4))'
+            f_days_payroll = f'=IF({blank},"",{days_ref}-J{data_row})'
             f_gross        = f'=IF({blank},"",ROUND(O{data_row}*P{data_row},2))'
-            f_sal_per_hour = f'=IF({blank},"",ROUND(O{data_row}/{payroll_daily},4))'
+            f_sal_per_hour = f'=IF({blank},"",ROUND(O{data_row}/{hours_ref},4))'
             f_extra_sal    = f'=IF({blank},"",ROUND(V{data_row}*R{data_row},2))'
-            f_calc_salary  = f'=IF({blank},"",ROUND(Q{data_row}+T{data_row},2))'
+            f_extra_day    = f'=IF({blank},"",ROUND(N(W{data_row})*O{data_row},2))'
+            f_calc_salary  = f'=IF({blank},"",ROUND(Q{data_row}+T{data_row}+X{data_row},2))'
         else:
             f_sal_per_day   = None
             f_days_payroll  = None
@@ -928,6 +947,7 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             f_sal_per_hour  = None
             f_extra_sal     = None
             f_calc_salary   = None
+            f_extra_day     = None
 
         vals = [
             emp_id,             # A — 1
@@ -952,13 +972,15 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             f_extra_sal,        # T — 20  Extra Sal (formula)
             f_calc_salary,      # U — 21  Calculated Salary (formula)
             f_net_hours_raw,    # V — 22  Net Hours (raw), hidden math helper
+            None,               # W — 23  Extra Days (input)
+            f_extra_day,        # X — 24  Extra Day Pay (formula)
         ]
 
         for col, v in enumerate(vals, 1):
             c = ws.cell(row=data_row, column=col, value=v)
             if col in (3, 4, 5, 6):
                 c.number_format = TIME_FMT
-            if col in (14, 15, 17, 18, 20, 21):
+            if col in (14, 15, 17, 18, 20, 21, 24):
                 c.number_format = "#,##0.00"
             if col == 16:
                 c.number_format = "0"
@@ -968,6 +990,8 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
                 fill_c = C_EXCESS_BG if net > 0 else (C_SHORT_BG if net < 0 else C_ALT_ROW)
             elif col == 11 and isinstance(v, int) and v > 0:
                 fill_c = C_HOLIDAY_BG
+            elif col == 23:
+                fill_c = C_HOLIDAY_BG   # input cell
             elif col == 21 and monthly_salary is None:
                 fill_c = C_SHORT_BG
             else:
@@ -986,7 +1010,7 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
         ws.column_dimensions[ltr].width = 15
     for ltr in ['I', 'J', 'L', 'M']:
         ws.column_dimensions[ltr].width = 13
-    for ltr in ['N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U']:
+    for ltr in ['N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'W', 'X']:
         ws.column_dimensions[ltr].width = 16
     ws.column_dimensions['V'].hidden = True
 
@@ -1249,8 +1273,9 @@ def main():
         pd.DataFrame(map_rows),
         key=f"map_editor_{file_sig}",
         hide_index=True, use_container_width=True,
-        disabled=["Employee", "Part-time"],
+        disabled=["Employee"],
         column_config={
+            "Part-time":    st.column_config.CheckboxColumn(help="Starts from the sheet's daily target (8:00); tick or untick to override."),
             "Logs ID":      st.column_config.SelectboxColumn(options=[NONE_OPT] + id_opts, required=True),
             "Salary sheet": st.column_config.SelectboxColumn(options=[NONE_OPT] + sal_opts, required=True),
             "Salary override": st.column_config.NumberColumn(min_value=0.0, step=500.0),
@@ -1270,7 +1295,7 @@ def main():
             uid = f"{uid} #{k + 1}"
         raw_records[uid] = {'name': b['name'], 'id': emp_no, 'punches': b['punches']}
         emp_order.append(uid)
-        if is_pt_block(b):
+        if bool(row["Part-time"]):
             part_time_list.append(uid)
         override = float(row["Salary override"] or 0)
         if override > 0:
@@ -1287,11 +1312,11 @@ def main():
         if key not in st.session_state:
             st.session_state[key] = default
 
-    # New workbook → start from what the sheet says (yellow weekday = office
-    # holiday) instead of carrying over last month's manual entries.
+    # New workbook → start clean instead of carrying over last month's manual
+    # entries. Holidays are picked in the sidebar, not read from cell colour.
     if st.session_state.get('loaded_sig') != file_sig:
         st.session_state.loaded_sig    = file_sig
-        st.session_state.holiday_dates = [date(year, month, d) for d in data['holiday_days']]
+        st.session_state.holiday_dates = []
         st.session_state.wfh_records   = {}
         st.session_state.fixes         = {}
 
@@ -1313,8 +1338,8 @@ def main():
             help="Defaulted from the daily target row in the attendance sheet."
         )
         st.caption(
-            "Part-time is read from the sheet: anyone whose daily target is below the "
-            "full-time target. Change it in the sheet to change it here."
+            "Part-time starts from the sheet (daily target below full-time) and can be "
+            "ticked/unticked in the Match Employees table."
         )
         if part_time_list:
             st.caption(
