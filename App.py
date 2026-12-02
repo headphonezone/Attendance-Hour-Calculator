@@ -1337,15 +1337,17 @@ def main():
         "Part-time":    is_pt_block(b),
         "Logs ID":      id_opts[id_guess[k]] if id_guess[k] is not None else NONE_OPT,
         "Salary sheet": sal_opts[sal_guess[k]] if sal_guess[k] is not None else NONE_OPT,
-        "Salary override": 0.0,
+        "Salary override": float(salaries_src[sal_guess[k]][1]) if sal_guess[k] is not None else 0.0,
     } for k, b in enumerate(blocks)]
+    default_salary = [r["Salary override"] for r in map_rows]
 
     st.header("🔗 Match Employees")
     n_review = sum(1 for r in map_rows if NONE_OPT in (r["Logs ID"], r["Salary sheet"]))
     st.caption(
         "Names come from the attendance sheet. The ID is taken from the logs sheet and the "
         "salary from the salary sheet by closest name. Check the rows below and fix any "
-        "wrong or blank match — salary uses the override if you enter one."
+        "wrong or blank match. The Salary column shows the matched salary — type a "
+        "different number to override it."
     )
     if n_review:
         st.warning(f"⚠️ {n_review} employee(s) have a blank ID or salary match — review them below.")
@@ -1378,7 +1380,12 @@ def main():
         emp_order.append(uid)
         if bool(row["Part-time"]):
             part_time_list.append(uid)
+        # The column starts out showing the matched salary. Only a value the user
+        # actually changed counts as an override; otherwise the dropdown rules,
+        # so re-picking the salary-sheet match still updates the salary.
         override = float(row["Salary override"] or 0)
+        if abs(override - default_salary[k]) < 0.005:
+            override = 0.0
         if override > 0:
             salary_by_uid[uid] = override
         elif sal_pick in sal_opts:
