@@ -235,11 +235,39 @@ def parse_salary_file(uploaded_file):
         skipped.append(("?", "?", f"file read error: {e}"))
     return salary_map, name_map, skipped
 
+def parse_name_salary_file(uploaded_file):
+    """[(name, salary)] from an uploaded .xlsx/.csv whose first two columns
+    are Name and Salary (header row optional). Rows whose salary isn't a
+    positive number — including the header — are skipped and reported."""
+    fname = (uploaded_file.name or "").lower()
+    rows, skipped, out = [], [], []
+    try:
+        if fname.endswith(".csv"):
+            import csv as _csv
+            rows = list(_csv.reader(uploaded_file.getvalue().decode("utf-8-sig").splitlines()))
+        else:
+            wb   = openpyxl.load_workbook(uploaded_file, read_only=True, data_only=True)
+            rows = list(wb[wb.sheetnames[0]].iter_rows(values_only=True))
+    except Exception as e:
+        return [], [("?", f"file read error: {e}")]
+    for n, row in enumerate(rows, 1):
+        if not row or all(c is None for c in row):
+            continue
+        row  = list(row) + [None] * max(0, 2 - len(row))
+        name = " ".join(str(row[0]).split()) if row[0] is not None else ""
+        sal  = _parse_salary_number(row[1])
+        if not name or sal is None or sal <= 0:
+            if n > 1:    # row 1 is normally the header
+                skipped.append((n, f"couldn't read name/salary: {row[0]!r}, {row[1]!r}"))
+            continue
+        out.append((name, sal))
+    return out, skipped
+
 def make_salary_template():
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Salary Master"
-    ws.append(["ID", "Name", "Monthly Salary"])
+    ws.title = "Salary List"
+    ws.append(["Name", "Salary"])
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -574,15 +602,16 @@ def build_employees_dec(emp_order, raw_records, fixes, wfh_records, year, month,
                     week_data[wk][day] = hrs
 
         # Every Sunday and holiday is a paid day at the employee's own
-        # credit hours (not a working day). If they also punched in/worked
-        # from home that day, the hours worked are paid ON TOP of the credit.
+        # credit hours (not a working day). Working that day is paid by the
+        # DAY, not by the hour: the hours are ignored here (only the credit
+        # stays) and the day is counted in Extra Days (see get_extra_days).
         for cday in holiday_day_nums | month_sundays:
             try:
                 date(year, month, cday)
             except ValueError:
                 continue
             wk = get_week_number(cday, year, month)
-            week_data[wk][cday] = week_data[wk].get(cday, 0.0) + emp_daily_target
+            week_data[wk][cday] = emp_daily_target
 
         if week_data:
             employees_dec[uid] = dict(week_data)
@@ -649,6 +678,14 @@ def get_days_worked(uid, raw_records, wfh_records, holiday_dates, year, month):
     punched_days     = {d for d, p in raw_records[uid]['punches'].items() if p} - holiday_day_nums
     wfh_non_holiday  = {d for d in wfh_records.get(uid, {}) if d not in holiday_day_nums}
     return len(punched_days | wfh_non_holiday)
+
+def get_extra_days(uid, raw_records, wfh_records, holiday_dates, year, month):
+    """Sundays/holidays the person actually worked (punched or WFH). Each is
+    paid as one extra day's salary on top of the paid Sunday/holiday credit."""
+    paid = set(hd.day for hd in holiday_dates if hd.year == year and hd.month == month)
+    paid |= set(get_month_sundays(year, month))
+    worked = {d for d, p in raw_records[uid]['punches'].items() if p} | set(wfh_records.get(uid, {}))
+    return len(paid & worked)
 
 def sum_week_hours(day_dict):
     return sum(day_dict.values())
@@ -920,6 +957,7 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
         net               = round(total_hours_dec - total_target_dec, 2)
 
         monthly_salary = salary_map.get(normalize_id(emp_id))
+        extra_days     = get_extra_days(uid, raw_records, wfh_records, holiday_dates, year, month)
 
         if True:
             # Formulas are written for every employee, even with no salary yet:
@@ -988,7 +1026,7 @@ def write_consolidated_sheet(wb, employees_dec, emp_order, raw_records, period_s
             f_extra_sal,        # T — 20  Extra Sal (formula)
             f_calc_salary,      # U — 21  Calculated Salary (formula)
             f_net_hours_raw,    # V — 22  Net Hours (raw), hidden math helper
-            None,               # W — 23  Extra Days (input)
+            extra_days or None, # W — 23  Extra Days (pre-filled: Sundays/holidays worked; editable)
             f_extra_day,        # X — 24  Extra Day Pay (formula)
         ]
 
@@ -1083,8 +1121,7 @@ def write_individual_sheet(wb, uid, week_dict, period_str, year, month,
             if (is_holiday or is_sunday) and worked_extra:
                 kind = "Holiday" if is_holiday else "Sunday"
                 fill_c = C_HOLIDAY_BG
-                note   = (f"{kind} paid {decimal_to_hhmm(credit)} + worked "
-                          f"{decimal_to_hhmm(max(0.0, hrs - credit))}")
+                note   = f"{kind} paid {decimal_to_hhmm(credit)} + worked (1 extra day's salary)"
                 is_wfh = False
             elif is_holiday:
                 fill_c, note = C_HOLIDAY_BG, f"Holiday (Paid – {decimal_to_hhmm(hrs)} hrs)"
@@ -1242,7 +1279,7 @@ def main():
     if not data['has_logs']:
         st.warning("⚠️ No logs sheet ('No :' / 'Name :' layout) found — IDs can't be matched.")
     if not data['has_salary']:
-        st.warning("⚠️ No salary sheet ('Name of the Staff' / 'Basic Salary') found — salary preview disabled.")
+        st.info("ℹ️ No salary sheet in the workbook — upload a salary list below, type salaries in the table, or enter them in the Excel.")
 
     year, month = data['year'], data['month']
     if year is None:
@@ -1264,13 +1301,35 @@ def main():
         return round(t, 4)
     is_pt_block  = lambda b: bool(b['target']) and b['target'] < ft_sheet_tgt - 1e-6
 
+    st.header("💰 Salary List")
+    t_col, u_col = st.columns([1, 3])
+    t_col.download_button("📄 Template", make_salary_template(),
+                          "salary_list_template.xlsx", key="salary_template_dl")
+    salary_file = u_col.file_uploader(
+        "Upload salary list (Name, Salary columns) — matched to employees by name. "
+        "Leave empty to use the salary sheet inside the workbook.",
+        type=["xlsx", "csv"], key="salary_upload")
+    salaries_src = data['salaries']
+    if salary_file is not None:
+        up_salaries, up_skipped = parse_name_salary_file(salary_file)
+        if up_salaries:
+            salaries_src = up_salaries
+            st.success(f"✅ Loaded {len(up_salaries)} salaries from {salary_file.name}.")
+        else:
+            st.warning("⚠️ No valid Name/Salary rows found — using the workbook's salary sheet instead.")
+        if up_skipped:
+            with st.expander(f"⚠️ {len(up_skipped)} row(s) couldn't be read"):
+                for rn, why in up_skipped:
+                    st.write(f"Row {rn}: {why}")
+    salaries_sig = f"{len(salaries_src)}:{sum(v for _, v in salaries_src):.0f}"
+
     # Name → ID (logs sheet) and name → salary row (salary sheet), best guesses
     # first; anything under the threshold is left blank for the user to pick.
     NONE_OPT   = "— none —"
     id_opts    = [f"{i} – {n}" for i, n in data['log_ids']]
-    sal_opts   = [f"{n} – {int(s):,}" for n, s in data['salaries']]
+    sal_opts   = [f"{n} – {int(s):,}" for n, s in salaries_src]
     id_guess   = match_names([b['name'] for b in blocks], [n for _, n in data['log_ids']])
-    sal_guess  = match_names([b['name'] for b in blocks], [n for n, _ in data['salaries']])
+    sal_guess  = match_names([b['name'] for b in blocks], [n for n, _ in salaries_src])
 
     file_sig = f"{uploaded.name}:{uploaded.size}"
     map_rows = [{
@@ -1292,7 +1351,7 @@ def main():
         st.warning(f"⚠️ {n_review} employee(s) have a blank ID or salary match — review them below.")
     edited = st.data_editor(
         pd.DataFrame(map_rows),
-        key=f"map_editor_{file_sig}",
+        key=f"map_editor_{file_sig}_{salaries_sig}",
         hide_index=True, use_container_width=True,
         disabled=["Employee"],
         column_config={
@@ -1323,7 +1382,7 @@ def main():
         if override > 0:
             salary_by_uid[uid] = override
         elif sal_pick in sal_opts:
-            salary_by_uid[uid] = data['salaries'][sal_opts.index(sal_pick)][1]
+            salary_by_uid[uid] = salaries_src[sal_opts.index(sal_pick)][1]
     active_employees = emp_order
 
     for key, default in [
@@ -1654,7 +1713,9 @@ def main():
             gross_salary   = round(sal_per_day * days_payroll, 2)
             sal_per_hour   = sal_per_day / payroll_daily
             extra_sal      = round(net * sal_per_hour, 2)
-            calc_salary    = round(gross_salary + extra_sal, 2)
+            extra_days     = get_extra_days(uid, raw_records, wfh_records, holiday_dates, year, month)
+            extra_day_pay  = round(extra_days * sal_per_day, 2)
+            calc_salary    = round(gross_salary + extra_sal + extra_day_pay, 2)
 
             salary_preview.append({
                 "Employee":              raw_records[uid]['name'].title(),
@@ -1666,6 +1727,8 @@ def main():
                 "Days Worked (Payroll)": days_payroll,
                 "Gross Salary":          gross_salary,
                 "Extra Sal":             extra_sal,
+                "Extra Days":            extra_days,
+                "Extra Day Pay":         extra_day_pay,
                 "Calculated Salary":     calc_salary,
             })
         if salary_preview:
